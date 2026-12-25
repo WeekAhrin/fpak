@@ -1,5 +1,7 @@
 # fpak
 
+[![CI](https://github.com/reflet-cpp/fpak/actions/workflows/ci.yml/badge.svg)](https://github.com/reflet-cpp/fpak/actions/workflows/ci.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/reflet-cpp/fpak/badge)](https://scorecard.dev/viewer/?uri=github.com/reflet-cpp/fpak) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 Pure, engine-agnostic, standalone header-only C++20/23/26 library for reading, writing, and layering `.fpak` v1 binary archives.
 
 - Zero heap allocations and zero exceptions in the reader (`View`), hashing primitives (`hash.hpp`), and overlay stack (`OverlayStack`).
