@@ -2,33 +2,30 @@
 
 [![CI](https://github.com/reflet-cpp/fpak/actions/workflows/ci.yml/badge.svg)](https://github.com/reflet-cpp/fpak/actions/workflows/ci.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/reflet-cpp/fpak/badge)](https://scorecard.dev/viewer/?uri=github.com/reflet-cpp/fpak) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Pure, engine-agnostic, standalone header-only C++20/23/26 library for reading, writing, and layering `.fpak` v1 binary archives.
+Header-only C++20/23/26 library for reading, writing, verifying, and layering `.fpak` v1 binary archives. Supports IEEE 802.3 CRC-32, FIPS 180-4 SHA-256, HMAC-SHA256, RFC 8032 Ed25519 signatures, and layered overlays with tombstone shadowing.
 
-- Zero heap allocations and zero exceptions in the reader (`View`), hashing primitives (`hash.hpp`), and overlay stack (`OverlayStack`).
-- Compiles cleanly with `-fno-exceptions -fno-rtti` and `-Wall -Wextra -Wpedantic -Werror`.
-- Alignment-safe unaligned reads via `std::memcpy` and portable little-endian wire layout.
-- Integrity verification with IEEE 802.3 CRC-32 per entry, FIPS 180-4 SHA-256, and RFC 2104 HMAC-SHA256.
-
-## Headers
-
-- `<fpak/hash.hpp>` — `constexpr` FNV-1a 64-bit, IEEE 802.3 CRC-32, `Sha256` (`hash`, `hmac`, `constantTimeEquals`).
-- `<fpak/fpak.hpp>` — `Header` (64B), `Entry` (24B), `Status`, and zero-allocation `View`.
-- `<fpak/builder.hpp>` — Cold-path `Builder` with deduplication (last-write-wins), sorted TOC, 16-byte aligned payloads, and digest generation.
-- `<fpak/overlay.hpp>` — Fixed-capacity `OverlayStack<MaxLayers>` with top-layer override and `entry_flags::kTombstone` shadowing.
-
-## Binary Format (v1, little-endian)
-
-1. `Header` (64 bytes): magic `"FPAK"` (`0x4B415046`), version `1`, flags, entry count, TOC offset (`64`), 16-byte-aligned payload offset, total size, 32-byte digest over `[toc_offset .. total_size)`.
-2. `Entry[entry_count]` (24 bytes each, strictly sorted by 64-bit `id`): `id`, `offset`, `size`, opaque `kind`, `flags` (bit 0 = tombstone), `reserved`, `crc32`.
-3. Aligned payload bytes.
-
-## Build & Test
+## Quick start
 
 ```bash
 cmake -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
+
+## Headers
+
+- `<fpak/hash.hpp>` — `constexpr` FNV-1a 64-bit, IEEE 802.3 CRC-32, and `Sha256` (`hash`, `hmac`, `constantTimeEquals`).
+- `<fpak/ed25519.hpp>` — RFC 8032 Ed25519 key derivation, signing, and strict canonical verification.
+- `<fpak/fpak.hpp>` — `Header` (64 B), `Entry` (24 B), `Status`, and zero-allocation `View` (`mount`, `mountEd25519`).
+- `<fpak/builder.hpp>` — `Builder` with deduplication, sorted table of contents, 16-byte-aligned payloads, SHA-256/HMAC, and `buildEd25519`.
+- `<fpak/overlay.hpp>` — Fixed-capacity `OverlayStack<MaxLayers>` with top-layer override and `entry_flags::kTombstone` shadowing.
+
+## Binary format
+
+1. `Header` (64 bytes, little-endian): magic `"FPAK"` (`0x4B415046`), version `1`, flags, entry count, TOC offset (`64`), 16-byte-aligned payload offset, total size, 32-byte digest over `[toc_offset .. total_size)`.
+2. `Entry[entry_count]` (24 bytes each, sorted by 64-bit `id`): `id`, `offset`, `size`, opaque `kind`, `flags` (bit 0 = tombstone), `reserved`, `crc32`.
+3. Aligned payload bytes.
+4. Optional 64-byte Ed25519 signature trailer over the serialized `Header` when `flags::kHasEd25519` is set.
 
 ## License
 
