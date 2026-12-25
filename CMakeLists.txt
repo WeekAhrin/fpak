@@ -9,9 +9,20 @@ endif()
 
 option(FPAK_BUILD_TESTS "Build fpak unit tests" ${FPAK_IS_TOP_LEVEL})
 option(FPAK_INSTALL "Enable install rules for fpak" ${FPAK_IS_TOP_LEVEL})
+option(FPAK_ALLOW_FETCHCONTENT
+  "Fetch aws-lc/xz/zstd via FetchContent when system libraries are not found (e.g. Android/Emscripten)" ON)
 
-find_package(OpenSSL REQUIRED)
-find_package(LibLZMA REQUIRED)
+set(_FPAK_CRYPTO_TARGET "")
+find_package(OpenSSL QUIET)
+if(OpenSSL_FOUND AND TARGET OpenSSL::Crypto)
+  set(_FPAK_CRYPTO_TARGET OpenSSL::Crypto)
+endif()
+
+set(_FPAK_LZMA_TARGET "")
+find_package(LibLZMA QUIET)
+if(LibLZMA_FOUND AND TARGET LibLZMA::LibLZMA)
+  set(_FPAK_LZMA_TARGET LibLZMA::LibLZMA)
+endif()
 
 set(_FPAK_ZSTD_TARGET "")
 find_package(zstd CONFIG QUIET)
@@ -22,9 +33,110 @@ elseif(TARGET zstd::libzstd_static)
 elseif(TARGET zstd::libzstd)
   set(_FPAK_ZSTD_TARGET zstd::libzstd)
 else()
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
-  set(_FPAK_ZSTD_TARGET PkgConfig::ZSTD)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(ZSTD QUIET IMPORTED_TARGET libzstd)
+    if(TARGET PkgConfig::ZSTD)
+      set(_FPAK_ZSTD_TARGET PkgConfig::ZSTD)
+    endif()
+  endif()
+endif()
+
+set(_FPAK_EXTRA_INCLUDES "")
+if((NOT _FPAK_CRYPTO_TARGET OR NOT _FPAK_LZMA_TARGET OR NOT _FPAK_ZSTD_TARGET) AND FPAK_ALLOW_FETCHCONTENT)
+  include(FetchContent)
+  set(_fpak_had_build_testing OFF)
+  if(DEFINED BUILD_TESTING)
+    set(_fpak_had_build_testing ON)
+    set(_fpak_saved_build_testing "${BUILD_TESTING}")
+  endif()
+  set(_fpak_had_build_shared OFF)
+  if(DEFINED BUILD_SHARED_LIBS)
+    set(_fpak_had_build_shared ON)
+    set(_fpak_saved_build_shared "${BUILD_SHARED_LIBS}")
+  endif()
+  set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+  if(NOT _FPAK_CRYPTO_TARGET)
+    message(STATUS "fpak: OpenSSL not found; fetching aws-lc v5.19.0 (OpenSSL EVP compatible)")
+    set(DISABLE_PERL ON CACHE BOOL "" FORCE)
+    set(DISABLE_GO ON CACHE BOOL "" FORCE)
+    set(BUILD_TOOL OFF CACHE BOOL "" FORCE)
+    set(BUILD_LIBSSL OFF CACHE BOOL "" FORCE)
+    if(EMSCRIPTEN)
+      set(OPENSSL_NO_ASM ON CACHE BOOL "" FORCE)
+    endif()
+    FetchContent_Declare(aws_lc
+      URL "https://github.com/aws/aws-lc/archive/refs/tags/v5.19.0.tar.gz"
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(aws_lc)
+    set(_FPAK_CRYPTO_TARGET crypto)
+    if(DEFINED aws_lc_SOURCE_DIR)
+      list(APPEND _FPAK_EXTRA_INCLUDES "$<BUILD_INTERFACE:${aws_lc_SOURCE_DIR}/include>")
+    endif()
+  endif()
+
+  if(NOT _FPAK_LZMA_TARGET)
+    message(STATUS "fpak: LibLZMA not found; fetching xz v5.8.2")
+    set(XZ_TOOL_XZ OFF CACHE BOOL "" FORCE)
+    set(XZ_TOOL_XZDEC OFF CACHE BOOL "" FORCE)
+    set(XZ_TOOL_LZMADEC OFF CACHE BOOL "" FORCE)
+    set(XZ_TOOL_LZMAINFO OFF CACHE BOOL "" FORCE)
+    set(XZ_DOC OFF CACHE BOOL "" FORCE)
+    set(XZ_NLS OFF CACHE BOOL "" FORCE)
+    if(EMSCRIPTEN)
+      set(XZ_THREADS OFF CACHE BOOL "" FORCE)
+      set(ENABLE_THREADS OFF CACHE BOOL "" FORCE)
+    endif()
+    FetchContent_Declare(xz
+      URL "https://github.com/tukaani-project/xz/archive/refs/tags/v5.8.2.tar.gz"
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(xz)
+    if(TARGET liblzma::liblzma)
+      set(_FPAK_LZMA_TARGET liblzma::liblzma)
+    else()
+      set(_FPAK_LZMA_TARGET liblzma)
+    endif()
+  endif()
+
+  if(NOT _FPAK_ZSTD_TARGET)
+    message(STATUS "fpak: zstd not found; fetching zstd v1.5.7")
+    set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
+    if(EMSCRIPTEN)
+      set(ZSTD_MULTITHREAD_SUPPORT OFF CACHE BOOL "" FORCE)
+    endif()
+    FetchContent_Declare(zstd
+      URL "https://github.com/facebook/zstd/archive/refs/tags/v1.5.7.tar.gz"
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+      SOURCE_SUBDIR build/cmake
+    )
+    FetchContent_MakeAvailable(zstd)
+    set(_FPAK_ZSTD_TARGET libzstd_static)
+  endif()
+
+  if(_fpak_had_build_testing)
+    set(BUILD_TESTING "${_fpak_saved_build_testing}" CACHE BOOL "" FORCE)
+  endif()
+  if(_fpak_had_build_shared)
+    set(BUILD_SHARED_LIBS "${_fpak_saved_build_shared}" CACHE BOOL "" FORCE)
+  endif()
+endif()
+
+if(NOT _FPAK_CRYPTO_TARGET)
+  message(FATAL_ERROR "fpak: OpenSSL::Crypto not found (enable FPAK_ALLOW_FETCHCONTENT or install OpenSSL)")
+endif()
+if(NOT _FPAK_LZMA_TARGET)
+  message(FATAL_ERROR "fpak: LibLZMA not found (enable FPAK_ALLOW_FETCHCONTENT or install liblzma)")
+endif()
+if(NOT _FPAK_ZSTD_TARGET)
+  message(FATAL_ERROR "fpak: libzstd not found (enable FPAK_ALLOW_FETCHCONTENT or install libzstd)")
 endif()
 
 add_library(fpak INTERFACE)
@@ -34,11 +146,12 @@ target_include_directories(fpak
   INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
+    ${_FPAK_EXTRA_INCLUDES}
 )
 target_link_libraries(fpak
   INTERFACE
-    OpenSSL::Crypto
-    LibLZMA::LibLZMA
+    ${_FPAK_CRYPTO_TARGET}
+    ${_FPAK_LZMA_TARGET}
     ${_FPAK_ZSTD_TARGET}
 )
 target_compile_features(fpak INTERFACE cxx_std_20)
