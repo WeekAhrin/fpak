@@ -34,7 +34,7 @@ elseif(TARGET zstd::libzstd)
   set(_FPAK_ZSTD_TARGET zstd::libzstd)
 else()
   find_package(PkgConfig QUIET)
-  if(PkgConfig_FOUND)
+  if(PkgConfig_FOUND AND (NOT CMAKE_CROSSCOMPILING OR DEFINED ENV{PKG_CONFIG_SYSROOT_DIR}))
     pkg_check_modules(ZSTD QUIET IMPORTED_TARGET libzstd)
     if(TARGET PkgConfig::ZSTD)
       set(_FPAK_ZSTD_TARGET PkgConfig::ZSTD)
@@ -87,8 +87,7 @@ if((NOT _FPAK_CRYPTO_TARGET OR NOT _FPAK_LZMA_TARGET OR NOT _FPAK_ZSTD_TARGET) A
     set(XZ_DOC OFF CACHE BOOL "" FORCE)
     set(XZ_NLS OFF CACHE BOOL "" FORCE)
     if(EMSCRIPTEN)
-      set(XZ_THREADS OFF CACHE BOOL "" FORCE)
-      set(ENABLE_THREADS OFF CACHE BOOL "" FORCE)
+      set(XZ_THREADS "no" CACHE STRING "" FORCE)
     endif()
     FetchContent_Declare(xz
       URL "https://github.com/tukaani-project/xz/archive/refs/tags/v5.8.2.tar.gz"
@@ -99,6 +98,9 @@ if((NOT _FPAK_CRYPTO_TARGET OR NOT _FPAK_LZMA_TARGET OR NOT _FPAK_ZSTD_TARGET) A
       set(_FPAK_LZMA_TARGET liblzma::liblzma)
     else()
       set(_FPAK_LZMA_TARGET liblzma)
+    endif()
+    if(DEFINED xz_SOURCE_DIR)
+      list(APPEND _FPAK_EXTRA_INCLUDES "$<BUILD_INTERFACE:${xz_SOURCE_DIR}/src/liblzma/api>")
     endif()
   endif()
 
@@ -119,6 +121,9 @@ if((NOT _FPAK_CRYPTO_TARGET OR NOT _FPAK_LZMA_TARGET OR NOT _FPAK_ZSTD_TARGET) A
     )
     FetchContent_MakeAvailable(zstd)
     set(_FPAK_ZSTD_TARGET libzstd_static)
+    if(DEFINED zstd_SOURCE_DIR)
+      list(APPEND _FPAK_EXTRA_INCLUDES "$<BUILD_INTERFACE:${zstd_SOURCE_DIR}/lib>")
+    endif()
   endif()
 
   if(_fpak_had_build_testing)
