@@ -18,22 +18,51 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev libzstd-dev liblzma-dev pkg-config
 
-      - name: Build
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install openssl@3 zstd xz pkg-config
+
+      - name: Configure (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DCMAKE_PREFIX_PATH="$(brew --prefix zstd);$(brew --prefix xz)"
+          else
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          fi
+
+      - name: Build (Unix)
+        if: runner.os != 'Windows'
         run: cmake --build build --config Release --parallel
 
-      - name: Test
+      - name: Test (Unix)
+        if: runner.os != 'Windows'
         run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Windows dependency note
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($env:VCPKG_ROOT -and (Test-Path "$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake")) {
+            Write-Host "Using vcpkg toolchain from $env:VCPKG_ROOT"
+            cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DCMAKE_BUILD_TYPE=Release
+            cmake --build build --config Release --parallel
+            ctest --test-dir build -C Release --output-on-failure
+          } else {
+            Write-Host "::notice::Skipping Windows build: vcpkg OpenSSL/zstd/liblzma toolchain not configured."
+          }
 
   format-and-standards:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang-format
-        run: sudo apt-get update && sudo apt-get install -y clang-format
+      - name: Install dependencies and clang-format
+        run: sudo apt-get update && sudo apt-get install -y clang-format libssl-dev libzstd-dev liblzma-dev pkg-config
 
       - name: Check formatting
         run: clang-format --dry-run --Werror include/fpak/*.hpp tests/*.cpp

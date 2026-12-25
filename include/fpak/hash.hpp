@@ -1,14 +1,18 @@
 #pragma once
 
 /// @file hash.hpp
-/// @brief Zero-allocation constexpr FNV-1a 64-bit, IEEE 802.3 CRC-32, SHA-256, and HMAC-SHA256.
+/// @brief Zero-allocation FNV-1a 64-bit, IEEE 802.3 CRC-32, and OpenSSL 3 EVP SHA-256 / HMAC-SHA256.
 
-#include <algorithm>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+
 #include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -17,6 +21,8 @@ namespace fpak {
 
   inline constexpr uint64_t kFnv1a64OffsetBasis = 14695981039346656037ull;
   inline constexpr uint64_t kFnv1a64Prime = 1099511628211ull;
+
+  using Hash256 = std::array<uint8_t, 32>;
 
   /// @brief Compile-time and runtime 64-bit FNV-1a hash.
   [[nodiscard]] constexpr uint64_t fnv1a64(std::string_view name) noexcept {
@@ -73,13 +79,9 @@ namespace fpak {
              (static_cast<uint32_t>(p[3]) << 24u);
     }
 
-    [[nodiscard]] constexpr uint32_t rotr32(uint32_t x, uint32_t n) noexcept {
-      return (x >> n) | (x << (32u - n));
-    }
-
-    [[nodiscard]] constexpr uint32_t readBe32(const uint8_t* p) noexcept {
-      return (static_cast<uint32_t>(p[0]) << 24u) | (static_cast<uint32_t>(p[1]) << 16u) |
-             (static_cast<uint32_t>(p[2]) << 8u) | static_cast<uint32_t>(p[3]);
+    [[nodiscard]] inline const uint8_t* safeEmptyBytePtr() noexcept {
+      static constexpr uint8_t kDummy = 0u;
+      return &kDummy;
     }
 
   }  // namespace detail
@@ -104,202 +106,117 @@ namespace fpak {
     return ~crc;
   }
 
-  /// @brief Zero-allocation stack-only FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA256 implementation.
+  /// @brief OpenSSL 3 EVP-backed SHA-256 and HMAC-SHA256 wrapper (exception-free, RTTI-free).
   class Sha256 {
    public:
     static constexpr std::size_t kDigestSize = 32;
     static constexpr std::size_t kBlockSize = 64;
 
-    constexpr Sha256() noexcept {
+    Sha256() noexcept : ctx_(EVP_MD_CTX_new()) {
       reset();
     }
 
-    constexpr void reset() noexcept {
-      state_ = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
-      bit_len_ = 0u;
-      buf_len_ = 0u;
-    }
-
-    constexpr void update(std::span<const uint8_t> data) noexcept {
-      const uint8_t* ptr = data.data();
-      std::size_t remaining = data.size();
-      if (buf_len_ > 0u && remaining > 0u) {
-        const std::size_t take = std::min(kBlockSize - buf_len_, remaining);
-        if (!std::is_constant_evaluated()) {
-          std::memcpy(buf_.data() + buf_len_, ptr, take);
-        } else {
-          for (std::size_t i = 0u; i < take; ++i) {
-            buf_[buf_len_ + i] = ptr[i];
-          }
-        }
-        buf_len_ += take;
-        ptr += take;
-        remaining -= take;
-        if (buf_len_ == kBlockSize) {
-          compress(buf_.data());
-          bit_len_ += 512u;
-          buf_len_ = 0u;
-        }
-      }
-      while (remaining >= kBlockSize) {
-        compress(ptr);
-        bit_len_ += 512u;
-        ptr += kBlockSize;
-        remaining -= kBlockSize;
-      }
-      if (remaining > 0u) {
-        if (!std::is_constant_evaluated()) {
-          std::memcpy(buf_.data() + buf_len_, ptr, remaining);
-        } else {
-          for (std::size_t i = 0u; i < remaining; ++i) {
-            buf_[buf_len_ + i] = ptr[i];
-          }
-        }
-        buf_len_ += remaining;
+    ~Sha256() noexcept {
+      if (ctx_ != nullptr) {
+        EVP_MD_CTX_free(ctx_);
+        ctx_ = nullptr;
       }
     }
 
-    [[nodiscard]] constexpr std::array<uint8_t, kDigestSize> finalize() noexcept {
-      bit_len_ += static_cast<uint64_t>(buf_len_) * 8u;
-      buf_[buf_len_++] = 0x80u;
-      if (buf_len_ > 56u) {
-        while (buf_len_ < kBlockSize) {
-          buf_[buf_len_++] = 0u;
-        }
-        compress(buf_.data());
-        buf_len_ = 0u;
-      }
-      while (buf_len_ < 56u) {
-        buf_[buf_len_++] = 0u;
-      }
-      for (int i = 7; i >= 0; --i) {
-        buf_[buf_len_++] = static_cast<uint8_t>((bit_len_ >> (i * 8)) & 0xFFu);
-      }
-      compress(buf_.data());
+    Sha256(const Sha256&) = delete;
+    Sha256& operator=(const Sha256&) = delete;
 
-      std::array<uint8_t, kDigestSize> out{};
-      for (std::size_t i = 0u; i < 8u; ++i) {
-        out[i * 4u + 0u] = static_cast<uint8_t>((state_[i] >> 24u) & 0xFFu);
-        out[i * 4u + 1u] = static_cast<uint8_t>((state_[i] >> 16u) & 0xFFu);
-        out[i * 4u + 2u] = static_cast<uint8_t>((state_[i] >> 8u) & 0xFFu);
-        out[i * 4u + 3u] = static_cast<uint8_t>(state_[i] & 0xFFu);
+    Sha256(Sha256&& other) noexcept : ctx_(other.ctx_), ok_(other.ok_) {
+      other.ctx_ = nullptr;
+      other.ok_ = false;
+    }
+
+    Sha256& operator=(Sha256&& other) noexcept {
+      if (this != &other) {
+        if (ctx_ != nullptr) {
+          EVP_MD_CTX_free(ctx_);
+        }
+        ctx_ = other.ctx_;
+        ok_ = other.ok_;
+        other.ctx_ = nullptr;
+        other.ok_ = false;
+      }
+      return *this;
+    }
+
+    void reset() noexcept {
+      ok_ = (ctx_ != nullptr) && (EVP_DigestInit_ex(ctx_, EVP_sha256(), nullptr) == 1);
+    }
+
+    void update(std::span<const uint8_t> data) noexcept {
+      if (!ok_ || data.empty()) {
+        return;
+      }
+      ok_ = (EVP_DigestUpdate(ctx_, data.data(), data.size()) == 1);
+    }
+
+    [[nodiscard]] Hash256 finalize() noexcept {
+      Hash256 out{};
+      if (!ok_) {
+        return out;
+      }
+      unsigned int out_len = 0u;
+      if (EVP_DigestFinal_ex(ctx_, out.data(), &out_len) != 1 || out_len != kDigestSize) {
+        out.fill(0u);
+      }
+      ok_ = false;
+      return out;
+    }
+
+    [[nodiscard]] static Hash256 hash(std::span<const uint8_t> data) noexcept {
+      Hash256 out{};
+      unsigned int out_len = 0u;
+      const uint8_t* ptr = data.empty() ? detail::safeEmptyBytePtr() : data.data();
+      if (EVP_Digest(ptr, data.size(), out.data(), &out_len, EVP_sha256(), nullptr) != 1 || out_len != kDigestSize) {
+        out.fill(0u);
       }
       return out;
     }
 
-    [[nodiscard]] static constexpr std::array<uint8_t, kDigestSize> hash(std::span<const uint8_t> data) noexcept {
-      Sha256 ctx;
-      ctx.update(data);
-      return ctx.finalize();
+    [[nodiscard]] static Hash256 hmac(std::span<const uint8_t> key, std::span<const uint8_t> data) noexcept {
+      Hash256 out{};
+      if (key.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return out;
+      }
+      unsigned int out_len = 0u;
+      const uint8_t* key_ptr = key.empty() ? detail::safeEmptyBytePtr() : key.data();
+      const uint8_t* data_ptr = data.empty() ? detail::safeEmptyBytePtr() : data.data();
+      if (HMAC(EVP_sha256(), key_ptr, static_cast<int>(key.size()), data_ptr, data.size(), out.data(), &out_len) ==
+              nullptr ||
+          out_len != kDigestSize) {
+        out.fill(0u);
+      }
+      return out;
     }
 
-    [[nodiscard]] static constexpr std::array<uint8_t, kDigestSize> hmac(std::span<const uint8_t> key,
-                                                                         std::span<const uint8_t> data) noexcept {
-      std::array<uint8_t, kBlockSize> key_block{};
-      if (key.size() > kBlockSize) {
-        const auto hashed = hash(key);
-        for (std::size_t i = 0u; i < kDigestSize; ++i) {
-          key_block[i] = hashed[i];
-        }
-      } else {
-        for (std::size_t i = 0u; i < key.size(); ++i) {
-          key_block[i] = key[i];
-        }
-      }
-
-      std::array<uint8_t, kBlockSize> ipad{};
-      std::array<uint8_t, kBlockSize> opad{};
-      for (std::size_t i = 0u; i < kBlockSize; ++i) {
-        ipad[i] = static_cast<uint8_t>(key_block[i] ^ 0x36u);
-        opad[i] = static_cast<uint8_t>(key_block[i] ^ 0x5cu);
-      }
-
-      Sha256 inner;
-      inner.update(ipad);
-      inner.update(data);
-      const auto inner_digest = inner.finalize();
-
-      Sha256 outer;
-      outer.update(opad);
-      outer.update(inner_digest);
-      return outer.finalize();
-    }
-
-    [[nodiscard]] static constexpr bool constantTimeEquals(std::span<const uint8_t> a,
-                                                           std::span<const uint8_t> b) noexcept {
+    [[nodiscard]] static bool constantTimeEquals(std::span<const uint8_t> a, std::span<const uint8_t> b) noexcept {
       if (a.size() != b.size()) {
         return false;
       }
-      uint8_t diff = 0u;
-      for (std::size_t i = 0u; i < a.size(); ++i) {
-        diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(a[i] ^ b[i]));
+      if (a.empty()) {
+        return true;
       }
-      return diff == 0u;
+      return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
     }
 
    private:
-    static constexpr std::array<uint32_t, 64> kRoundConstants = {
-        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
-
-    constexpr void compress(const uint8_t* block) noexcept {
-      std::array<uint32_t, 64> w{};
-      for (std::size_t i = 0u; i < 16u; ++i) {
-        w[i] = detail::readBe32(block + i * 4u);
-      }
-      for (std::size_t i = 16u; i < 64u; ++i) {
-        const uint32_t s0 = detail::rotr32(w[i - 15u], 7u) ^ detail::rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
-        const uint32_t s1 = detail::rotr32(w[i - 2u], 17u) ^ detail::rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
-        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
-      }
-
-      uint32_t a = state_[0];
-      uint32_t b = state_[1];
-      uint32_t c = state_[2];
-      uint32_t d = state_[3];
-      uint32_t e = state_[4];
-      uint32_t f = state_[5];
-      uint32_t g = state_[6];
-      uint32_t h = state_[7];
-
-      for (std::size_t i = 0u; i < 64u; ++i) {
-        const uint32_t s1 = detail::rotr32(e, 6u) ^ detail::rotr32(e, 11u) ^ detail::rotr32(e, 25u);
-        const uint32_t ch = (e & f) ^ (~e & g);
-        const uint32_t temp1 = h + s1 + ch + kRoundConstants[i] + w[i];
-        const uint32_t s0 = detail::rotr32(a, 2u) ^ detail::rotr32(a, 13u) ^ detail::rotr32(a, 22u);
-        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        const uint32_t temp2 = s0 + maj;
-
-        h = g;
-        g = f;
-        f = e;
-        e = d + temp1;
-        d = c;
-        c = b;
-        b = a;
-        a = temp1 + temp2;
-      }
-
-      state_[0] += a;
-      state_[1] += b;
-      state_[2] += c;
-      state_[3] += d;
-      state_[4] += e;
-      state_[5] += f;
-      state_[6] += g;
-      state_[7] += h;
-    }
-
-    std::array<uint32_t, 8> state_{};
-    std::array<uint8_t, kBlockSize> buf_{};
-    uint64_t bit_len_{0u};
-    std::size_t buf_len_{0u};
+    EVP_MD_CTX* ctx_{nullptr};
+    bool ok_{false};
   };
+
+  /// @brief Convenience helper returning HMAC-SHA256 via OpenSSL 3.
+  [[nodiscard]] inline Hash256 hmacSha256(std::span<const uint8_t> key, std::span<const uint8_t> data) noexcept {
+    return Sha256::hmac(key, data);
+  }
+
+  /// @brief Convenience constant-time byte comparison backed by OpenSSL `CRYPTO_memcmp`.
+  [[nodiscard]] inline bool constantTimeEqual(std::span<const uint8_t> a, std::span<const uint8_t> b) noexcept {
+    return Sha256::constantTimeEquals(a, b);
+  }
 
 }  // namespace fpak

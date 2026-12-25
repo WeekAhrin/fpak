@@ -62,12 +62,8 @@ namespace {
   static_assert(fpak::fnv1a64("alpha") != fpak::fnv1a64("beta"));
   static_assert(sizeof(fpak::Header) == 64);
   static_assert(sizeof(fpak::Entry) == 24);
+  static_assert(sizeof(fpak::EncodedHeader) == 16);
   static_assert(fpak::Sha256::kDigestSize == 32);
-
-  constexpr std::array<uint8_t, 3> kAbc = {'a', 'b', 'c'};
-  constexpr auto kConstexprAbcDigest = fpak::Sha256::hash(kAbc);
-  static_assert(kConstexprAbcDigest[0] == 0xBAu && kConstexprAbcDigest[1] == 0x78u && kConstexprAbcDigest[31] == 0xADu);
-  static_assert(fpak::Sha256::constantTimeEquals(kConstexprAbcDigest, kConstexprAbcDigest));
 
   void testHashes() {
     CHECK(fpak::crc32(asBytes("")) == 0x00000000u);
@@ -320,9 +316,12 @@ namespace {
     bad_pub[0] ^= 0x01u;
     CHECK(!fpak::ed25519::verify(bad_pub, msg3, sig3));
 
-    // Non-canonical S == L must be rejected.
+    // Non-canonical S == L must be rejected (RFC 8032 order L).
+    constexpr std::array<uint8_t, 32> kOrderL = {0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7,
+                                                 0xa2, 0xde, 0xf9, 0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10};
     auto non_canonical_sig = sig1;
-    std::memcpy(non_canonical_sig.data() + 32u, fpak::ed25519::detail::kOrderL.data(), 32u);
+    std::memcpy(non_canonical_sig.data() + 32u, kOrderL.data(), 32u);
     CHECK(!fpak::ed25519::verify(pub1, {}, non_canonical_sig));
   }
 
@@ -379,6 +378,143 @@ namespace {
     // Truncated trailer -> InvalidBounds.
     CHECK(!fpak::View::mountEd25519(std::span<const uint8_t>(pack.data(), pack.size() - 1u), pub, &status).has_value());
     CHECK(status == fpak::Status::InvalidBounds);
+  }
+
+  std::vector<uint8_t> makePseudoRandomBytes(std::size_t size, uint64_t seed) {
+    std::vector<uint8_t> out(size);
+    uint64_t state = seed;
+    for (std::size_t i = 0; i < size; ++i) {
+      // SplitMix64 stream for deterministic high-entropy test data (non-cryptographic).
+      state += 0x9e3779b97f4a7c15ull;
+      uint64_t z = state;
+      z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ull;
+      z = (z ^ (z >> 27u)) * 0x94d049bb133111ebull;
+      z = z ^ (z >> 31u);
+      out[i] = static_cast<uint8_t>(z & 0xFFu);
+    }
+    return out;
+  }
+
+  void testCompressionAndDeltaCodecs() {
+    // 1. Standalone Zstd & LZMA round-trip on compressible asset.
+    std::vector<uint8_t> text_blob;
+    const std::string_view phrase = "fpak-compressible-asset-record-0123456789abcdef\n";
+    for (int i = 0; i < 1024; ++i) {
+      text_blob.insert(text_blob.end(), phrase.begin(), phrase.end());
+    }
+
+    fpak::Builder comp_builder;
+    CHECK(comp_builder.addCompressed("asset.zst", text_blob, fpak::CompressionCodec::Zstd, 1u));
+    CHECK(comp_builder.addCompressed("asset.xz", text_blob, fpak::CompressionCodec::Lzma, 1u));
+    const auto comp_pack = comp_builder.build();
+    CHECK(!comp_pack.empty());
+
+    fpak::Status status = fpak::Status::InvalidHeader;
+    const auto comp_view = fpak::View::mount(comp_pack, {}, &status);
+    CHECK(comp_view.has_value() && status == fpak::Status::Ok);
+
+    std::vector<uint8_t> decoded;
+    CHECK(comp_view->decodeEntry("asset.zst", std::nullopt, decoded) == fpak::Status::Ok);
+    CHECK(decoded == text_blob);
+    const auto zst_entry = comp_view->findEntry("asset.zst");
+    CHECK(zst_entry.has_value() && (zst_entry->flags & fpak::entry_flags::kCompressedZstd) != 0u);
+    CHECK(zst_entry->size < text_blob.size() / 10u);
+
+    CHECK(comp_view->decodeEntry("asset.xz", std::nullopt, decoded) == fpak::Status::Ok);
+    CHECK(decoded == text_blob);
+    const auto xz_entry = comp_view->findEntry("asset.xz");
+    CHECK(xz_entry.has_value() && (xz_entry->flags & fpak::entry_flags::kCompressedLzma) != 0u);
+    CHECK(xz_entry->size < text_blob.size() / 10u);
+
+    // 2. 256 KB high-entropy asset with 128-byte mutation -> >90% delta reduction for both Zstd & LZMA.
+    constexpr std::size_t kAssetSize = 256u * 1024u;
+    const auto base_asset = makePseudoRandomBytes(kAssetSize, 0x123456789ABCDEF0ull);
+    auto new_asset = base_asset;
+    for (std::size_t i = 0; i < 128u; ++i) {
+      new_asset[100000u + i] ^= static_cast<uint8_t>(0x5Au + i);
+    }
+
+    const auto seed = hexToBytes<32>("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    const auto pub = fpak::ed25519::derivePublicKey(seed);
+
+    fpak::Builder delta_builder;
+    CHECK(delta_builder.addDelta("patch.zstd", base_asset, new_asset, fpak::DeltaCodec::Zstd, 2u));
+    CHECK(delta_builder.addDelta("patch.lzma", base_asset, new_asset, fpak::DeltaCodec::Lzma, 2u));
+    const auto signed_delta_pack = delta_builder.buildEd25519(seed);
+    CHECK(!signed_delta_pack.empty());
+
+    const auto delta_view = fpak::View::mountEd25519(signed_delta_pack, pub, &status);
+    CHECK(delta_view.has_value() && status == fpak::Status::Ok);
+
+    const auto dz_entry = delta_view->findEntry("patch.zstd");
+    const auto dl_entry = delta_view->findEntry("patch.lzma");
+    CHECK(dz_entry.has_value() && (dz_entry->flags & fpak::entry_flags::kDeltaZstd) != 0u);
+    CHECK(dl_entry.has_value() && (dl_entry->flags & fpak::entry_flags::kDeltaLzma) != 0u);
+
+    const double zstd_reduction = 100.0 * (1.0 - static_cast<double>(dz_entry->size) / static_cast<double>(kAssetSize));
+    const double lzma_reduction = 100.0 * (1.0 - static_cast<double>(dl_entry->size) / static_cast<double>(kAssetSize));
+    std::printf("256KB delta (128B diff): zstd=%u B (%.2f%% smaller), lzma=%u B (%.2f%% smaller)\n", dz_entry->size,
+                zstd_reduction, dl_entry->size, lzma_reduction);
+    CHECK(dz_entry->size < kAssetSize / 10u);
+    CHECK(dl_entry->size < kAssetSize / 10u);
+
+    CHECK(delta_view->decodeEntry("patch.zstd", base_asset, decoded) == fpak::Status::Ok);
+    CHECK(decoded == new_asset);
+    CHECK(delta_view->decodeEntry("patch.lzma", base_asset, decoded) == fpak::Status::Ok);
+    CHECK(decoded == new_asset);
+
+    // 3. addAutoEncoded chooses delta when beneficial and falls back to raw for random incompressible data.
+    const auto random_blob = makePseudoRandomBytes(8192u, 0xCAFEBABE11223344ull);
+    fpak::Builder auto_builder;
+    auto_builder.addAutoEncoded("auto.delta", new_asset, base_asset);
+    auto_builder.addAutoEncoded("auto.raw", random_blob);
+    const auto auto_pack = auto_builder.build();
+    const auto auto_view = fpak::View::mount(auto_pack);
+    CHECK(auto_view.has_value());
+    const auto auto_delta = auto_view->findEntry("auto.delta");
+    const auto auto_raw = auto_view->findEntry("auto.raw");
+    CHECK(auto_delta.has_value() && (auto_delta->flags & fpak::entry_flags::kCodecMask) != 0u);
+    CHECK(auto_delta->size < kAssetSize / 10u);
+    CHECK(auto_view->decodeEntry("auto.delta", base_asset, decoded) == fpak::Status::Ok);
+    CHECK(decoded == new_asset);
+    CHECK(auto_raw.has_value() && (auto_raw->flags & fpak::entry_flags::kCodecMask) == 0u);
+    CHECK(auto_raw->size == random_blob.size());
+    CHECK(auto_view->decodeEntry("auto.raw", std::nullopt, decoded) == fpak::Status::Ok);
+    CHECK(decoded == random_blob);
+
+    // 4. Tamper and safety rejections.
+    auto wrong_base = base_asset;
+    wrong_base[0] ^= 0xFFu;
+    CHECK(delta_view->decodeEntry("patch.zstd", wrong_base, decoded) != fpak::Status::Ok);
+    CHECK(delta_view->decodeEntry("patch.lzma", wrong_base, decoded) != fpak::Status::Ok);
+    CHECK(delta_view->decodeEntry("patch.zstd", std::nullopt, decoded) != fpak::Status::Ok);
+
+    // Max decoded size bomb guard.
+    CHECK(comp_view->decodeEntry("asset.zst", std::nullopt, decoded, 64u) != fpak::Status::Ok);
+    CHECK(comp_view->decodeEntry("asset.xz", std::nullopt, decoded, 64u) != fpak::Status::Ok);
+
+    // Flipped byte inside compressed stream (re-pack unsigned so outer CRC matches payload? No, test both!).
+    const auto raw_zst = fpak::codec::encodeCompressed(text_blob, fpak::CompressionCodec::Zstd);
+    CHECK(raw_zst.size() > fpak::EncodedHeader::kSize + 2u);
+    auto bad_zst_stream = raw_zst;
+    bad_zst_stream[fpak::EncodedHeader::kSize + 2u] ^= 0xFFu;
+    CHECK(!fpak::codec::decode(fpak::entry_flags::kCompressedZstd, bad_zst_stream, {}, false, decoded));
+
+    // Corrupted original_crc32 inside EncodedHeader.
+    auto bad_zst_crc = raw_zst;
+    bad_zst_crc[4u] ^= 0x01u;
+    CHECK(!fpak::codec::decode(fpak::entry_flags::kCompressedZstd, bad_zst_crc, {}, false, decoded));
+
+    // Multiple codec bits set rejected at mount time (unsigned pack so TOC edit reaches codec check).
+    fpak::Builder bad_flags_builder;
+    bad_flags_builder.add("asset.raw", asBytes("payload"));
+    auto bad_flags_pack = bad_flags_builder.build(fpak::flags::kNone);
+    fpak::Entry e0{};
+    std::memcpy(&e0, bad_flags_pack.data() + 64u, sizeof(e0));
+    e0.flags = static_cast<uint8_t>(fpak::entry_flags::kCompressedZstd | fpak::entry_flags::kCompressedLzma);
+    std::memcpy(bad_flags_pack.data() + 64u, &e0, sizeof(e0));
+    CHECK(!fpak::View::mount(bad_flags_pack, {}, &status).has_value());
+    CHECK(status == fpak::Status::InvalidHeader);
   }
 
   void testOverlayStack() {
@@ -446,6 +582,7 @@ int main() {
   testHmacAndTamperRejection();
   testEd25519Rfc8032Vectors();
   testEd25519BundleRoundTripAndRejections();
+  testCompressionAndDeltaCodecs();
   testOverlayStack();
 
   if (g_failures != 0) {

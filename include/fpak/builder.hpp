@@ -51,6 +51,97 @@ namespace fpak {
       addTombstone(fnv1a64(name), kind);
     }
 
+    /// @brief Compresses `data` with Zstd or LZMA and inserts the encoded entry. Returns false on codec failure.
+    [[nodiscard]] bool addCompressed(uint64_t id,
+                                     std::span<const uint8_t> data,
+                                     CompressionCodec codec,
+                                     uint8_t kind = 0u,
+                                     uint8_t extra_flags = entry_flags::kNone) {
+      const auto encoded = codec::encodeCompressed(data, codec);
+      if (encoded.empty()) {
+        return false;
+      }
+      const uint8_t flag =
+          codec == CompressionCodec::Zstd ? entry_flags::kCompressedZstd : entry_flags::kCompressedLzma;
+      add(id, encoded, kind, static_cast<uint8_t>((extra_flags & ~entry_flags::kCodecMask) | flag));
+      return true;
+    }
+
+    [[nodiscard]] bool addCompressed(std::string_view name,
+                                     std::span<const uint8_t> data,
+                                     CompressionCodec codec,
+                                     uint8_t kind = 0u,
+                                     uint8_t extra_flags = entry_flags::kNone) {
+      return addCompressed(fnv1a64(name), data, codec, kind, extra_flags);
+    }
+
+    /// @brief Delta-encodes `new_data` against `base_data` with Zstd or LZMA and inserts the entry.
+    [[nodiscard]] bool addDelta(uint64_t id,
+                                std::span<const uint8_t> base_data,
+                                std::span<const uint8_t> new_data,
+                                DeltaCodec codec,
+                                uint8_t kind = 0u,
+                                uint8_t extra_flags = entry_flags::kNone) {
+      const auto encoded = codec::encodeDelta(base_data, new_data, codec);
+      if (encoded.empty()) {
+        return false;
+      }
+      const uint8_t flag = codec == DeltaCodec::Zstd ? entry_flags::kDeltaZstd : entry_flags::kDeltaLzma;
+      add(id, encoded, kind, static_cast<uint8_t>((extra_flags & ~entry_flags::kCodecMask) | flag));
+      return true;
+    }
+
+    [[nodiscard]] bool addDelta(std::string_view name,
+                                std::span<const uint8_t> base_data,
+                                std::span<const uint8_t> new_data,
+                                DeltaCodec codec,
+                                uint8_t kind = 0u,
+                                uint8_t extra_flags = entry_flags::kNone) {
+      return addDelta(fnv1a64(name), base_data, new_data, codec, kind, extra_flags);
+    }
+
+    /// @brief Tries raw, Zstd, LZMA (and Zstd-delta / LZMA-delta if `base_data` is given), storing the strictly
+    /// smallest representation (falling back to raw if no encoded variant shrinks the payload).
+    void addAutoEncoded(uint64_t id,
+                        std::span<const uint8_t> new_data,
+                        std::optional<std::span<const uint8_t>> base_data = std::nullopt,
+                        uint8_t kind = 0u,
+                        uint8_t extra_flags = entry_flags::kNone) {
+      uint8_t best_flag = entry_flags::kNone;
+      std::vector<uint8_t> best_bytes;
+      std::size_t best_size = new_data.size();
+
+      auto consider = [&](uint8_t flag, std::vector<uint8_t> candidate) {
+        if (!candidate.empty() && candidate.size() < best_size) {
+          best_size = candidate.size();
+          best_flag = flag;
+          best_bytes = std::move(candidate);
+        }
+      };
+
+      consider(entry_flags::kCompressedZstd, codec::encodeCompressed(new_data, CompressionCodec::Zstd));
+      consider(entry_flags::kCompressedLzma, codec::encodeCompressed(new_data, CompressionCodec::Lzma));
+      if (base_data.has_value()) {
+        consider(entry_flags::kDeltaZstd, codec::encodeDelta(*base_data, new_data, DeltaCodec::Zstd));
+        consider(entry_flags::kDeltaLzma, codec::encodeDelta(*base_data, new_data, DeltaCodec::Lzma));
+      }
+
+      const uint8_t clean_extra = static_cast<uint8_t>(extra_flags & ~entry_flags::kCodecMask);
+      if (best_flag == entry_flags::kNone) {
+        add(id, new_data, kind, clean_extra);
+      } else {
+        add(id, best_bytes, kind, static_cast<uint8_t>(clean_extra | best_flag));
+      }
+    }
+
+    void addAutoEncoded(std::string_view name,
+                        std::span<const uint8_t> new_data,
+                        std::optional<std::span<const uint8_t>> base_data = std::nullopt,
+                        uint8_t kind = 0u,
+                        uint8_t extra_flags = entry_flags::kNone) {
+      addAutoEncoded(fnv1a64(name), new_data, base_data, kind, extra_flags);
+    }
+
     void clear() noexcept {
       records_.clear();
     }

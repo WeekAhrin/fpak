@@ -3,6 +3,7 @@
 /// @file fpak.hpp
 /// @brief Zero-allocation `.fpak` v1 archive reader (`View`) and binary format definitions.
 
+#include <fpak/codec.hpp>
 #include <fpak/ed25519.hpp>
 #include <fpak/hash.hpp>
 
@@ -25,10 +26,9 @@ namespace fpak {
     inline constexpr uint16_t kHasEd25519 = 1u << 3;
   }  // namespace flags
 
-  /// @brief Flags stored in `Entry::flags`. Bits 1..7 are reserved for callers.
+  /// @brief Flags stored in `Entry::flags`. Codec flags are defined in `<fpak/codec.hpp>`; bits 5..7 are reserved.
   namespace entry_flags {
-    inline constexpr uint8_t kNone = 0;
-    inline constexpr uint8_t kTombstone = 1u << 0;
+    // kNone, kTombstone, kCompressedZstd, kCompressedLzma, kDeltaZstd, kDeltaLzma, kCodecMask are in codec.hpp.
   }  // namespace entry_flags
 
   /// @brief 64-byte binary header at offset 0 of a `.fpak` v1 archive (little-endian).
@@ -341,7 +341,7 @@ namespace fpak {
       return crc32(*payload) == entry.crc32;
     }
 
-    /// @brief Looks up `id`, rejects tombstones, verifies entry CRC-32, and returns its payload slice.
+    /// @brief Looks up `id`, rejects tombstones, verifies entry CRC-32, and returns its raw payload slice.
     [[nodiscard]] std::optional<std::span<const uint8_t>> findPayload(uint64_t id,
                                                                       Status* out_status = nullptr) const noexcept {
       const auto entry = findEntry(id);
@@ -382,6 +382,56 @@ namespace fpak {
       return findPayload(fnv1a64(name), out_status);
     }
 
+    /// @brief Verifies and decodes an entry's payload (raw, compressed, or base-relative delta) into `out_buf`.
+    [[nodiscard]] Status decodeEntry(const Entry& entry,
+                                     std::optional<std::span<const uint8_t>> base_data,
+                                     std::vector<uint8_t>& out_buf,
+                                     std::size_t max_decoded_size = kDefaultMaxDecodedSize) const {
+      out_buf.clear();
+      if (!valid_) {
+        return Status::InvalidHeader;
+      }
+      if ((entry.flags & entry_flags::kTombstone) != 0u) {
+        return Status::Tombstoned;
+      }
+      if (!codec::detail::validateCodecFlags(entry.flags)) {
+        return Status::InvalidHeader;
+      }
+      const auto payload = payloadFor(entry);
+      if (!payload.has_value()) {
+        return Status::InvalidBounds;
+      }
+      if (crc32(*payload) != entry.crc32) {
+        return Status::CrcMismatch;
+      }
+      const std::span<const uint8_t> base_span = base_data.has_value() ? *base_data : std::span<const uint8_t>{};
+      if (!codec::decode(entry.flags, *payload, base_span, base_data.has_value(), out_buf, max_decoded_size)) {
+        return Status::InvalidBounds;
+      }
+      return Status::Ok;
+    }
+
+    /// @brief Looks up `id`, verifies entry integrity, and decodes its payload into `out_buf`.
+    [[nodiscard]] Status decodeEntry(uint64_t id,
+                                     std::optional<std::span<const uint8_t>> base_data,
+                                     std::vector<uint8_t>& out_buf,
+                                     std::size_t max_decoded_size = kDefaultMaxDecodedSize) const {
+      out_buf.clear();
+      const auto entry = findEntry(id);
+      if (!entry.has_value()) {
+        return Status::NotFound;
+      }
+      return decodeEntry(*entry, base_data, out_buf, max_decoded_size);
+    }
+
+    /// @brief Looks up `fnv1a64(name)`, verifies entry integrity, and decodes its payload into `out_buf`.
+    [[nodiscard]] Status decodeEntry(std::string_view name,
+                                     std::optional<std::span<const uint8_t>> base_data,
+                                     std::vector<uint8_t>& out_buf,
+                                     std::size_t max_decoded_size = kDefaultMaxDecodedSize) const {
+      return decodeEntry(fnv1a64(name), base_data, out_buf, max_decoded_size);
+    }
+
    private:
     [[nodiscard]] static std::optional<View> validateTocAndFinalize(std::span<const uint8_t> data,
                                                                     const Header& hdr,
@@ -402,6 +452,9 @@ namespace fpak {
           if (entry.id <= prev.id) {
             return fail(Status::InvalidBounds);
           }
+        }
+        if (!codec::detail::validateCodecFlags(entry.flags)) {
+          return fail(Status::InvalidHeader);
         }
         const bool is_tombstone = (entry.flags & entry_flags::kTombstone) != 0u;
         if (is_tombstone) {

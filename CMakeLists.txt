@@ -10,6 +10,23 @@ endif()
 option(FPAK_BUILD_TESTS "Build fpak unit tests" ${FPAK_IS_TOP_LEVEL})
 option(FPAK_INSTALL "Enable install rules for fpak" ${FPAK_IS_TOP_LEVEL})
 
+find_package(OpenSSL REQUIRED)
+find_package(LibLZMA REQUIRED)
+
+set(_FPAK_ZSTD_TARGET "")
+find_package(zstd CONFIG QUIET)
+if(TARGET zstd::libzstd_shared)
+  set(_FPAK_ZSTD_TARGET zstd::libzstd_shared)
+elseif(TARGET zstd::libzstd_static)
+  set(_FPAK_ZSTD_TARGET zstd::libzstd_static)
+elseif(TARGET zstd::libzstd)
+  set(_FPAK_ZSTD_TARGET zstd::libzstd)
+else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
+  set(_FPAK_ZSTD_TARGET PkgConfig::ZSTD)
+endif()
+
 add_library(fpak INTERFACE)
 add_library(fpak::fpak ALIAS fpak)
 
@@ -17,6 +34,12 @@ target_include_directories(fpak
   INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
+)
+target_link_libraries(fpak
+  INTERFACE
+    OpenSSL::Crypto
+    LibLZMA::LibLZMA
+    ${_FPAK_ZSTD_TARGET}
 )
 target_compile_features(fpak INTERFACE cxx_std_20)
 
