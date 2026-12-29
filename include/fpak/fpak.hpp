@@ -26,9 +26,10 @@ namespace fpak {
     inline constexpr uint16_t kHasEd25519 = 1u << 3;
   }  // namespace flags
 
-  /// @brief Flags stored in `Entry::flags`. Codec flags are defined in `<fpak/codec.hpp>`; bits 5..7 are reserved.
+  /// @brief Flags stored in `Entry::flags`. Codec flags are defined in `<fpak/codec.hpp>`; bits 6..7 are reserved.
   namespace entry_flags {
-    // kNone, kTombstone, kCompressedZstd, kCompressedLzma, kDeltaZstd, kDeltaLzma, kCodecMask are in codec.hpp.
+    // kNone, kTombstone, kCompressedZstd, kCompressedLzma, kDeltaZstd, kDeltaLzma, kCompressedLz4, and kCodecMask are
+    // defined in codec.hpp.
   }  // namespace entry_flags
 
   /// @brief 64-byte binary header at offset 0 of a `.fpak` v1 archive (little-endian).

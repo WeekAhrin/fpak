@@ -1,12 +1,26 @@
 #pragma once
 
 /// @file codec.hpp
-/// @brief Entry compression and binary delta codecs backed by libzstd and liblzma (ISO C++20/23/26).
+/// @brief Entry compression and binary delta codecs backed by built-in LZ4 and optional libzstd / liblzma (ISO
+/// C++20/23/26).
+
+#ifndef FPAK_ENABLE_ZSTD
+#define FPAK_ENABLE_ZSTD 1
+#endif
+
+#ifndef FPAK_ENABLE_LZMA
+#define FPAK_ENABLE_LZMA 1
+#endif
 
 #include <fpak/hash.hpp>
+#include <fpak/lz4_block.hpp>
 
+#if FPAK_ENABLE_LZMA
 #include <lzma.h>
+#endif
+#if FPAK_ENABLE_ZSTD
 #include <zstd.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -26,13 +40,15 @@ namespace fpak {
     inline constexpr uint8_t kCompressedLzma = 1u << 2;
     inline constexpr uint8_t kDeltaZstd = 1u << 3;
     inline constexpr uint8_t kDeltaLzma = 1u << 4;
-    inline constexpr uint8_t kCodecMask = kCompressedZstd | kCompressedLzma | kDeltaZstd | kDeltaLzma;
+    inline constexpr uint8_t kCompressedLz4 = 1u << 5;
+    inline constexpr uint8_t kCodecMask = kCompressedZstd | kCompressedLzma | kDeltaZstd | kDeltaLzma | kCompressedLz4;
   }  // namespace entry_flags
 
   /// @brief Compression algorithm identifier for standalone compressed entries.
   enum class CompressionCodec : uint8_t {
     Zstd = 0,
     Lzma = 1,
+    Lz4 = 2,
   };
 
   /// @brief Binary delta algorithm identifier for base-relative patch entries.
@@ -59,6 +75,7 @@ namespace fpak {
 
     namespace detail {
 
+#if FPAK_ENABLE_LZMA
       inline constexpr std::size_t kLzmaDeltaBlockSize = 64u;
       inline constexpr uint8_t kLzmaDeltaMagic[4] = {'L', 'Z', 'D', '1'};
       inline constexpr uint8_t kOpLiteral = 0x00u;
@@ -76,6 +93,7 @@ namespace fpak {
         return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
                (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
       }
+#endif
 
       inline void writeHeader(uint8_t* dst, const EncodedHeader& hdr) noexcept {
         EncodedHeader wire = hdr;
@@ -112,6 +130,7 @@ namespace fpak {
         return (codec_bits & static_cast<uint8_t>(codec_bits - 1u)) == 0u;
       }
 
+#if FPAK_ENABLE_ZSTD
       [[nodiscard]] inline bool compressZstdImpl(std::span<const uint8_t> src,
                                                  std::span<const uint8_t> prefix,
                                                  std::vector<uint8_t>& out_payload) {
@@ -201,7 +220,9 @@ namespace fpak {
         }
         return true;
       }
+#endif  // FPAK_ENABLE_ZSTD
 
+#if FPAK_ENABLE_LZMA
       [[nodiscard]] inline bool compressLzmaImpl(std::span<const uint8_t> src, std::vector<uint8_t>& out_payload) {
         const std::size_t bound = lzma_stream_buffer_bound(src.size());
         if (bound == 0u) {
@@ -383,6 +404,7 @@ namespace fpak {
         }
         return true;
       }
+#endif  // FPAK_ENABLE_LZMA
 
       [[nodiscard]] inline std::vector<uint8_t> wrapEncoded(const EncodedHeader& hdr,
                                                             std::span<const uint8_t> payload) {
@@ -404,9 +426,15 @@ namespace fpak {
       std::vector<uint8_t> payload;
       bool ok = false;
       if (codec == CompressionCodec::Zstd) {
+#if FPAK_ENABLE_ZSTD
         ok = detail::compressZstdImpl(data, {}, payload);
+#endif
       } else if (codec == CompressionCodec::Lzma) {
+#if FPAK_ENABLE_LZMA
         ok = detail::compressLzmaImpl(data, payload);
+#endif
+      } else if (codec == CompressionCodec::Lz4) {
+        ok = lz4::compressBlockHC(data, payload);
       }
       if (!ok) {
         return {};
@@ -429,13 +457,20 @@ namespace fpak {
       std::vector<uint8_t> payload;
       bool ok = false;
       if (codec == DeltaCodec::Zstd) {
+#if FPAK_ENABLE_ZSTD
         ok = detail::compressZstdImpl(new_data, base_data, payload);
+#endif
       } else if (codec == DeltaCodec::Lzma) {
+#if FPAK_ENABLE_LZMA
         std::vector<uint8_t> delta_stream;
         if (detail::buildLzmaDeltaStream(base_data, new_data, delta_stream)) {
           ok = detail::compressLzmaImpl(delta_stream, payload);
         }
+#endif
       }
+#if !FPAK_ENABLE_ZSTD && !FPAK_ENABLE_LZMA
+      (void)base_data;
+#endif
       if (!ok) {
         return {};
       }
@@ -478,22 +513,46 @@ namespace fpak {
       }
       const std::span<const uint8_t> stream = encoded_payload.subspan(EncodedHeader::kSize);
 
+#if !FPAK_ENABLE_ZSTD && !FPAK_ENABLE_LZMA
+      (void)base_data;
+      (void)has_base;
+#endif
+
       if (codec_bits == entry_flags::kCompressedZstd) {
+#if FPAK_ENABLE_ZSTD
         if (!detail::decompressZstdImpl(stream, {}, hdr.original_size, out_buf)) {
           return false;
         }
+#else
+        return false;
+#endif
       } else if (codec_bits == entry_flags::kCompressedLzma) {
+#if FPAK_ENABLE_LZMA
         if (!detail::decompressLzmaImpl(stream, hdr.original_size, out_buf)) {
           return false;
         }
+#else
+        return false;
+#endif
+      } else if (codec_bits == entry_flags::kCompressedLz4) {
+        out_buf.resize(hdr.original_size);
+        if (!lz4::decompressBlock(stream, out_buf, hdr.original_size)) {
+          out_buf.clear();
+          return false;
+        }
       } else if (codec_bits == entry_flags::kDeltaZstd) {
+#if FPAK_ENABLE_ZSTD
         if (!has_base || crc32(base_data) != hdr.base_crc32) {
           return false;
         }
         if (!detail::decompressZstdImpl(stream, base_data, hdr.original_size, out_buf)) {
           return false;
         }
+#else
+        return false;
+#endif
       } else if (codec_bits == entry_flags::kDeltaLzma) {
+#if FPAK_ENABLE_LZMA
         if (!has_base || crc32(base_data) != hdr.base_crc32) {
           return false;
         }
@@ -530,6 +589,9 @@ namespace fpak {
         if (!detail::applyLzmaDeltaStream(base_data, delta_stream, hdr.original_size, out_buf)) {
           return false;
         }
+#else
+        return false;
+#endif
       } else {
         return false;
       }

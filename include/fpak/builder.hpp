@@ -51,18 +51,30 @@ namespace fpak {
       addTombstone(fnv1a64(name), kind);
     }
 
-    /// @brief Compresses `data` with Zstd or LZMA and inserts the encoded entry. Returns false on codec failure.
+    /// @brief Compresses `data` with Zstd, LZMA, or LZ4 and inserts the encoded entry. Returns false on codec failure.
     [[nodiscard]] bool addCompressed(uint64_t id,
                                      std::span<const uint8_t> data,
                                      CompressionCodec codec,
                                      uint8_t kind = 0u,
                                      uint8_t extra_flags = entry_flags::kNone) {
+      uint8_t flag = entry_flags::kNone;
+      switch (codec) {
+        case CompressionCodec::Zstd:
+          flag = entry_flags::kCompressedZstd;
+          break;
+        case CompressionCodec::Lzma:
+          flag = entry_flags::kCompressedLzma;
+          break;
+        case CompressionCodec::Lz4:
+          flag = entry_flags::kCompressedLz4;
+          break;
+        default:
+          return false;
+      }
       const auto encoded = codec::encodeCompressed(data, codec);
       if (encoded.empty()) {
         return false;
       }
-      const uint8_t flag =
-          codec == CompressionCodec::Zstd ? entry_flags::kCompressedZstd : entry_flags::kCompressedLzma;
       add(id, encoded, kind, static_cast<uint8_t>((extra_flags & ~entry_flags::kCodecMask) | flag));
       return true;
     }
@@ -100,8 +112,8 @@ namespace fpak {
       return addDelta(fnv1a64(name), base_data, new_data, codec, kind, extra_flags);
     }
 
-    /// @brief Tries raw, Zstd, LZMA (and Zstd-delta / LZMA-delta if `base_data` is given), storing the strictly
-    /// smallest representation (falling back to raw if no encoded variant shrinks the payload).
+    /// @brief Tries enabled codecs (Zstd, LZMA, LZ4, and Zstd-delta / LZMA-delta if `base_data` is given),
+    /// storing the smallest representation strictly smaller than 95% of the raw size (otherwise falling back to raw).
     void addAutoEncoded(uint64_t id,
                         std::span<const uint8_t> new_data,
                         std::optional<std::span<const uint8_t>> base_data = std::nullopt,
@@ -109,22 +121,40 @@ namespace fpak {
                         uint8_t extra_flags = entry_flags::kNone) {
       uint8_t best_flag = entry_flags::kNone;
       std::vector<uint8_t> best_bytes;
-      std::size_t best_size = new_data.size();
+      const std::size_t raw_size = new_data.size();
+      std::size_t best_size = raw_size;
 
       auto consider = [&](uint8_t flag, std::vector<uint8_t> candidate) {
-        if (!candidate.empty() && candidate.size() < best_size) {
+        if (candidate.empty()) {
+          return;
+        }
+        const bool under_threshold =
+            static_cast<uint64_t>(candidate.size()) * 100ull < static_cast<uint64_t>(raw_size) * 95ull;
+        if (under_threshold && candidate.size() < best_size) {
           best_size = candidate.size();
           best_flag = flag;
           best_bytes = std::move(candidate);
         }
       };
 
+#if FPAK_ENABLE_ZSTD
       consider(entry_flags::kCompressedZstd, codec::encodeCompressed(new_data, CompressionCodec::Zstd));
+#endif
+#if FPAK_ENABLE_LZMA
       consider(entry_flags::kCompressedLzma, codec::encodeCompressed(new_data, CompressionCodec::Lzma));
+#endif
+      consider(entry_flags::kCompressedLz4, codec::encodeCompressed(new_data, CompressionCodec::Lz4));
       if (base_data.has_value()) {
+#if FPAK_ENABLE_ZSTD
         consider(entry_flags::kDeltaZstd, codec::encodeDelta(*base_data, new_data, DeltaCodec::Zstd));
+#endif
+#if FPAK_ENABLE_LZMA
         consider(entry_flags::kDeltaLzma, codec::encodeDelta(*base_data, new_data, DeltaCodec::Lzma));
+#endif
       }
+#if !FPAK_ENABLE_ZSTD && !FPAK_ENABLE_LZMA
+      (void)base_data;
+#endif
 
       const uint8_t clean_extra = static_cast<uint8_t>(extra_flags & ~entry_flags::kCodecMask);
       if (best_flag == entry_flags::kNone) {

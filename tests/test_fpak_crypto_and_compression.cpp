@@ -4,11 +4,13 @@
 #include <fpak/ed25519.hpp>
 #include <fpak/fpak.hpp>
 #include <fpak/hash.hpp>
+#include <fpak/lz4_block.hpp>
 
 #include <gtest/gtest.h>
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 #include <span>
@@ -21,6 +23,7 @@ namespace {
   using fpak_test::asString;
   using fpak_test::hexToBytes;
   using fpak_test::hexToDigest;
+  using fpak_test::makePseudoRandomBytes;
 
   TEST(FpakCrypto, Hashes) {
     EXPECT_EQ(fpak::crc32(asBytes("")), 0x00000000u);
@@ -289,8 +292,16 @@ namespace {
     }
 
     fpak::Builder comp_builder;
+#if FPAK_ENABLE_ZSTD
     ASSERT_TRUE(comp_builder.addCompressed("asset.zst", text_blob, fpak::CompressionCodec::Zstd, 1u));
+#else
+    EXPECT_FALSE(comp_builder.addCompressed("asset.zst", text_blob, fpak::CompressionCodec::Zstd, 1u));
+#endif
+#if FPAK_ENABLE_LZMA
     ASSERT_TRUE(comp_builder.addCompressed("asset.xz", text_blob, fpak::CompressionCodec::Lzma, 1u));
+#else
+    EXPECT_FALSE(comp_builder.addCompressed("asset.xz", text_blob, fpak::CompressionCodec::Lzma, 1u));
+#endif
     const auto comp_pack = comp_builder.build();
     ASSERT_FALSE(comp_pack.empty());
 
@@ -300,23 +311,14 @@ namespace {
     EXPECT_EQ(status, fpak::Status::Ok);
 
     std::vector<uint8_t> decoded;
+#if FPAK_ENABLE_ZSTD
     EXPECT_EQ(comp_view->decodeEntry("asset.zst", std::nullopt, decoded), fpak::Status::Ok);
     EXPECT_EQ(decoded, text_blob);
     const auto zst_entry = comp_view->findEntry("asset.zst");
     ASSERT_TRUE(zst_entry.has_value());
     EXPECT_NE(zst_entry->flags & fpak::entry_flags::kCompressedZstd, 0u);
     EXPECT_LT(zst_entry->size, text_blob.size() / 10u);
-
-    EXPECT_EQ(comp_view->decodeEntry("asset.xz", std::nullopt, decoded), fpak::Status::Ok);
-    EXPECT_EQ(decoded, text_blob);
-    const auto xz_entry = comp_view->findEntry("asset.xz");
-    ASSERT_TRUE(xz_entry.has_value());
-    EXPECT_NE(xz_entry->flags & fpak::entry_flags::kCompressedLzma, 0u);
-    EXPECT_LT(xz_entry->size, text_blob.size() / 10u);
-
-    // Max decoded size bomb guard.
     EXPECT_NE(comp_view->decodeEntry("asset.zst", std::nullopt, decoded, 64u), fpak::Status::Ok);
-    EXPECT_NE(comp_view->decodeEntry("asset.xz", std::nullopt, decoded, 64u), fpak::Status::Ok);
 
     // Flipped byte inside compressed stream.
     const auto raw_zst = fpak::codec::encodeCompressed(text_blob, fpak::CompressionCodec::Zstd);
@@ -329,6 +331,17 @@ namespace {
     auto bad_zst_crc = raw_zst;
     bad_zst_crc[4u] ^= 0x01u;
     EXPECT_FALSE(fpak::codec::decode(fpak::entry_flags::kCompressedZstd, bad_zst_crc, {}, false, decoded));
+#endif
+
+#if FPAK_ENABLE_LZMA
+    EXPECT_EQ(comp_view->decodeEntry("asset.xz", std::nullopt, decoded), fpak::Status::Ok);
+    EXPECT_EQ(decoded, text_blob);
+    const auto xz_entry = comp_view->findEntry("asset.xz");
+    ASSERT_TRUE(xz_entry.has_value());
+    EXPECT_NE(xz_entry->flags & fpak::entry_flags::kCompressedLzma, 0u);
+    EXPECT_LT(xz_entry->size, text_blob.size() / 10u);
+    EXPECT_NE(comp_view->decodeEntry("asset.xz", std::nullopt, decoded, 64u), fpak::Status::Ok);
+#endif
 
     // Multiple codec bits set rejected at mount time (unsigned pack so TOC edit reaches codec check).
     fpak::Builder bad_flags_builder;
@@ -340,6 +353,256 @@ namespace {
     std::memcpy(bad_flags_pack.data() + 64u, &e0, sizeof(e0));
     EXPECT_FALSE(fpak::View::mount(bad_flags_pack, {}, &status).has_value());
     EXPECT_EQ(status, fpak::Status::InvalidHeader);
+  }
+
+  TEST(FpakCompression, Lz4BlockEmptyAndTiny) {
+    std::vector<uint8_t> compressed;
+    ASSERT_TRUE(fpak::lz4::compressBlock({}, compressed));
+    EXPECT_TRUE(compressed.empty());
+    ASSERT_TRUE(fpak::lz4::compressBlockHC({}, compressed));
+    EXPECT_TRUE(compressed.empty());
+
+    std::vector<uint8_t> out;
+    EXPECT_TRUE(fpak::lz4::decompressBlock({}, out, 0u));
+    out.resize(1u);
+    EXPECT_FALSE(fpak::lz4::decompressBlock({}, out, 1u));
+
+    for (const std::string_view sample : {"a", "ab", "hello", "12345678901", "123456789012"}) {
+      const auto src = asBytes(sample);
+      ASSERT_TRUE(fpak::lz4::compressBlock(src, compressed));
+      EXPECT_LE(compressed.size(), fpak::lz4::compressBound(src.size()));
+      out.assign(src.size(), 0u);
+      ASSERT_TRUE(fpak::lz4::decompressBlock(compressed, out, src.size()));
+      EXPECT_EQ(asString(out), sample);
+
+      ASSERT_TRUE(fpak::lz4::compressBlockHC(src, compressed));
+      EXPECT_LE(compressed.size(), fpak::lz4::compressBound(src.size()));
+      out.assign(src.size(), 0u);
+      ASSERT_TRUE(fpak::lz4::decompressBlock(compressed, out, src.size()));
+      EXPECT_EQ(asString(out), sample);
+    }
+  }
+
+  TEST(FpakCompression, Lz4BlockRepetitiveZerosAndIncompressible) {
+    // 64 KiB all-zeros buffer.
+    const std::vector<uint8_t> zeros(65536u, 0u);
+    std::vector<uint8_t> fast_out;
+    std::vector<uint8_t> hc_out;
+    ASSERT_TRUE(fpak::lz4::compressBlock(zeros, fast_out));
+    ASSERT_TRUE(fpak::lz4::compressBlockHC(zeros, hc_out));
+    EXPECT_LT(fast_out.size(), 512u);
+    EXPECT_LT(hc_out.size(), 512u);
+
+    std::vector<uint8_t> decoded(zeros.size(), 0xAAu);
+    ASSERT_TRUE(fpak::lz4::decompressBlock(fast_out, decoded, zeros.size()));
+    EXPECT_EQ(decoded, zeros);
+    decoded.assign(zeros.size(), 0xBBu);
+    ASSERT_TRUE(fpak::lz4::decompressBlock(hc_out, decoded, zeros.size()));
+    EXPECT_EQ(decoded, zeros);
+
+    // Repetitive text buffer.
+    std::vector<uint8_t> text_blob;
+    const std::string_view phrase = "fpak-lz4-compressible-asset-record-0123456789abcdef\n";
+    for (int i = 0; i < 1024; ++i) {
+      text_blob.insert(text_blob.end(), phrase.begin(), phrase.end());
+    }
+    ASSERT_TRUE(fpak::lz4::compressBlock(text_blob, fast_out));
+    ASSERT_TRUE(fpak::lz4::compressBlockHC(text_blob, hc_out));
+    EXPECT_LT(fast_out.size(), text_blob.size() / 10u);
+    EXPECT_LT(hc_out.size(), text_blob.size() / 10u);
+    std::printf("LZ4 repetitive text (%zu B): fast=%zu B (%.2f%%), HC=%zu B (%.2f%%)\n", text_blob.size(),
+                fast_out.size(), 100.0 * static_cast<double>(fast_out.size()) / static_cast<double>(text_blob.size()),
+                hc_out.size(), 100.0 * static_cast<double>(hc_out.size()) / static_cast<double>(text_blob.size()));
+
+    decoded.assign(text_blob.size(), 0u);
+    ASSERT_TRUE(fpak::lz4::decompressBlock(fast_out, decoded, text_blob.size()));
+    EXPECT_EQ(decoded, text_blob);
+    decoded.assign(text_blob.size(), 0u);
+    ASSERT_TRUE(fpak::lz4::decompressBlock(hc_out, decoded, text_blob.size()));
+    EXPECT_EQ(decoded, text_blob);
+
+    // Incompressible high-entropy random buffer.
+    const auto random_blob = makePseudoRandomBytes(16384u, 0x9E3779B97F4A7C15ull);
+    ASSERT_TRUE(fpak::lz4::compressBlock(random_blob, fast_out));
+    ASSERT_TRUE(fpak::lz4::compressBlockHC(random_blob, hc_out));
+    EXPECT_LE(fast_out.size(), fpak::lz4::compressBound(random_blob.size()));
+    EXPECT_LE(hc_out.size(), fpak::lz4::compressBound(random_blob.size()));
+
+    decoded.assign(random_blob.size(), 0u);
+    ASSERT_TRUE(fpak::lz4::decompressBlock(fast_out, decoded, random_blob.size()));
+    EXPECT_EQ(decoded, random_blob);
+    decoded.assign(random_blob.size(), 0u);
+    ASSERT_TRUE(fpak::lz4::decompressBlock(hc_out, decoded, random_blob.size()));
+    EXPECT_EQ(decoded, random_blob);
+  }
+
+  TEST(FpakCompression, Lz4BlockOverlappingMatchesAndMalformedRejections) {
+    // Hand-crafted LZ4 block with offset == 1 overlapping RLE match:
+    // Sequence 1: token = 0x1F (1 literal 'A', match_len = 15 + 0 + 4 = 19), literal 'A', offset = 1 (0x01, 0x00),
+    //             extra match length byte = 0x00
+    // Sequence 2 (last): token = 0x10 (1 literal 'Z'), literal 'Z'
+    const std::array<uint8_t, 7> rle_block = {0x1Fu, 'A', 0x01u, 0x00u, 0x00u, 0x10u, 'Z'};
+    std::vector<uint8_t> dst(21u, 0u);
+    ASSERT_TRUE(fpak::lz4::decompressBlock(rle_block, dst, 21u));
+    EXPECT_EQ(asString(dst), "AAAAAAAAAAAAAAAAAAAAZ");
+
+    // Overlapping periodic match (offset == 3, match_len == 11 -> 3 + 11 = 14 bytes + 1 trailing = 15).
+    // token = (3 << 4) | (11 - 4 = 7) = 0x37, literals "ABC", offset = 3, last token = 0x10, literal "!"
+    const std::array<uint8_t, 8> periodic_valid = {0x37u, 'A', 'B', 'C', 0x03u, 0x00u, 0x10u, '!'};
+    dst.assign(15u, 0u);
+    ASSERT_TRUE(fpak::lz4::decompressBlock(periodic_valid, dst, 15u));
+    EXPECT_EQ(asString(dst), "ABCABCABCABCAB!");
+
+    // Wrong expected_size (too small, too large, or dst smaller than expected_size).
+    std::vector<uint8_t> small_dst(20u, 0u);
+    EXPECT_FALSE(fpak::lz4::decompressBlock(rle_block, small_dst, 21u));
+    small_dst.resize(22u);
+    EXPECT_FALSE(fpak::lz4::decompressBlock(rle_block, small_dst, 20u));
+    EXPECT_FALSE(fpak::lz4::decompressBlock(rle_block, small_dst, 22u));
+
+    // Corrupt offset == 0.
+    const std::array<uint8_t, 6> zero_off = {0x10u, 'A', 0x00u, 0x00u, 0x10u, 'B'};
+    dst.resize(6u);
+    EXPECT_FALSE(fpak::lz4::decompressBlock(zero_off, dst, 6u));
+
+    // Corrupt offset > out_pos (out_pos == 1, offset == 2).
+    const std::array<uint8_t, 6> oob_off = {0x10u, 'A', 0x02u, 0x00u, 0x10u, 'B'};
+    EXPECT_FALSE(fpak::lz4::decompressBlock(oob_off, dst, 6u));
+
+    // Truncated literal payload (token claims 5 literals, only 2 bytes follow).
+    const std::array<uint8_t, 3> trunc_lit = {0x50u, 'A', 'B'};
+    dst.resize(5u);
+    EXPECT_FALSE(fpak::lz4::decompressBlock(trunc_lit, dst, 5u));
+
+    // Truncated extended literal length (0xF0 followed by 0xFF with no terminating byte).
+    const std::array<uint8_t, 2> trunc_ext_lit = {0xF0u, 0xFFu};
+    dst.resize(300u);
+    EXPECT_FALSE(fpak::lz4::decompressBlock(trunc_ext_lit, dst, 300u));
+
+    // Truncated match offset (only 1 byte after literals).
+    const std::array<uint8_t, 3> trunc_off = {0x10u, 'A', 0x01u};
+    dst.resize(5u);
+    EXPECT_FALSE(fpak::lz4::decompressBlock(trunc_off, dst, 5u));
+
+    // Match length overflow / exceeds expected_size.
+    const std::array<uint8_t, 8> match_overflow = {0x1Fu, 'A', 0x01u, 0x00u, 0xFFu, 0xFFu, 0xFFu, 0x00u};
+    dst.resize(32u);
+    EXPECT_FALSE(fpak::lz4::decompressBlock(match_overflow, dst, 32u));
+  }
+
+  TEST(FpakCompression, Lz4BlockHcVsFastRatio) {
+    // Construct structured text with repeated prefixes at multiple distances and lazy-match opportunities
+    // so HC hash chains + lazy evaluation achieve strictly better compression than single-slot fast LZ4.
+    std::string structured;
+    structured.reserve(16384u);
+    const std::string_view common_prefix = "common_prefix_value_0123456789_";
+    const std::string_view full_pattern = "Xcommon_prefix_value_0123456789_suffix_payload_block_end;";
+    structured += "HEAD:";
+    structured += common_prefix;
+    structured += "|BODY:";
+    structured += full_pattern;
+    for (int i = 0; i < 60; ++i) {
+      // Interleave short decoy phrases hashing nearby and the full pattern at varying offsets.
+      structured += "item_";
+      structured += static_cast<char>('A' + (i % 26));
+      structured += "_";
+      structured += common_prefix;
+      structured += "noise_";
+      structured += static_cast<char>('0' + (i % 10));
+      structured += "_";
+      structured += full_pattern;
+    }
+
+    const auto src = asBytes(structured);
+    std::vector<uint8_t> fast_out;
+    std::vector<uint8_t> hc_out;
+    ASSERT_TRUE(fpak::lz4::compressBlock(src, fast_out));
+    ASSERT_TRUE(fpak::lz4::compressBlockHC(src, hc_out));
+
+    std::vector<uint8_t> decoded(src.size(), 0u);
+    ASSERT_TRUE(fpak::lz4::decompressBlock(fast_out, decoded, src.size()));
+    EXPECT_EQ(asString(decoded), structured);
+    decoded.assign(src.size(), 0u);
+    ASSERT_TRUE(fpak::lz4::decompressBlock(hc_out, decoded, src.size()));
+    EXPECT_EQ(asString(decoded), structured);
+
+    std::printf("LZ4 structured text (%zu B): fast=%zu B, HC=%zu B\n", src.size(), fast_out.size(), hc_out.size());
+    EXPECT_LT(hc_out.size(), fast_out.size());
+  }
+
+  TEST(FpakCompression, Lz4BuilderViewRoundTripAndAutoEncoded) {
+    std::vector<uint8_t> text_blob;
+    const std::string_view phrase = "fpak-lz4-archive-entry-payload-0123456789abcdef\n";
+    for (int i = 0; i < 512; ++i) {
+      text_blob.insert(text_blob.end(), phrase.begin(), phrase.end());
+    }
+
+    fpak::Builder builder;
+    ASSERT_TRUE(builder.addCompressed("asset.lz4", text_blob, fpak::CompressionCodec::Lz4, 3u));
+    builder.addAutoEncoded("auto.text", text_blob);
+
+    // Random data cannot reach <95% of raw size, so addAutoEncoded keeps it raw.
+    const auto random_blob = makePseudoRandomBytes(4096u, 0x1122334455667788ull);
+    builder.addAutoEncoded("auto.random", random_blob);
+
+    // Marginally compressible tiny buffer where 16-byte EncodedHeader pushes encoded size >= 95% raw -> stays raw.
+    const auto tiny_rep = asBytes("AAAAAAAAAAAAAAAAAAAA");  // 20 bytes; 95% = 19 bytes; header alone is 16 bytes + >=4B
+    builder.addAutoEncoded("auto.tiny", tiny_rep);
+
+    const auto pack = builder.build();
+    ASSERT_FALSE(pack.empty());
+
+    fpak::Status status = fpak::Status::InvalidHeader;
+    const auto view = fpak::View::mount(pack, {}, &status);
+    ASSERT_TRUE(view.has_value());
+    EXPECT_EQ(status, fpak::Status::Ok);
+
+    const auto lz4_entry = view->findEntry("asset.lz4");
+    ASSERT_TRUE(lz4_entry.has_value());
+    EXPECT_EQ(lz4_entry->kind, 3u);
+    EXPECT_NE(lz4_entry->flags & fpak::entry_flags::kCompressedLz4, 0u);
+    EXPECT_LT(lz4_entry->size, text_blob.size() / 10u);
+
+    std::vector<uint8_t> decoded;
+    EXPECT_EQ(view->decodeEntry("asset.lz4", std::nullopt, decoded), fpak::Status::Ok);
+    EXPECT_EQ(decoded, text_blob);
+
+    // Bomb guard on LZ4 entry.
+    EXPECT_NE(view->decodeEntry("asset.lz4", std::nullopt, decoded, 64u), fpak::Status::Ok);
+
+    // Auto-encoded text uses a compressed codec (and specifically LZ4 when Zstd/LZMA are disabled).
+    const auto auto_text_entry = view->findEntry("auto.text");
+    ASSERT_TRUE(auto_text_entry.has_value());
+    EXPECT_NE(auto_text_entry->flags & fpak::entry_flags::kCodecMask, 0u);
+#if !FPAK_ENABLE_ZSTD && !FPAK_ENABLE_LZMA
+    EXPECT_NE(auto_text_entry->flags & fpak::entry_flags::kCompressedLz4, 0u);
+#endif
+    EXPECT_EQ(view->decodeEntry("auto.text", std::nullopt, decoded), fpak::Status::Ok);
+    EXPECT_EQ(decoded, text_blob);
+
+    // Random and tiny entries stay raw.
+    const auto auto_rand_entry = view->findEntry("auto.random");
+    ASSERT_TRUE(auto_rand_entry.has_value());
+    EXPECT_EQ(auto_rand_entry->flags & fpak::entry_flags::kCodecMask, 0u);
+    EXPECT_EQ(view->decodeEntry("auto.random", std::nullopt, decoded), fpak::Status::Ok);
+    EXPECT_EQ(decoded, random_blob);
+
+    const auto auto_tiny_entry = view->findEntry("auto.tiny");
+    ASSERT_TRUE(auto_tiny_entry.has_value());
+    EXPECT_EQ(auto_tiny_entry->flags & fpak::entry_flags::kCodecMask, 0u);
+    EXPECT_EQ(view->decodeEntry("auto.tiny", std::nullopt, decoded), fpak::Status::Ok);
+    EXPECT_EQ(decoded, std::vector<uint8_t>(tiny_rep.begin(), tiny_rep.end()));
+
+    // Corrupt LZ4 stream and corrupted EncodedHeader CRC rejected.
+    const auto raw_lz4 = fpak::codec::encodeCompressed(text_blob, fpak::CompressionCodec::Lz4);
+    ASSERT_GT(raw_lz4.size(), fpak::EncodedHeader::kSize + 2u);
+    auto bad_lz4_stream = raw_lz4;
+    bad_lz4_stream[fpak::EncodedHeader::kSize + 1u] ^= 0xFFu;
+    EXPECT_FALSE(fpak::codec::decode(fpak::entry_flags::kCompressedLz4, bad_lz4_stream, {}, false, decoded));
+
+    auto bad_lz4_crc = raw_lz4;
+    bad_lz4_crc[4u] ^= 0x01u;
+    EXPECT_FALSE(fpak::codec::decode(fpak::entry_flags::kCompressedLz4, bad_lz4_crc, {}, false, decoded));
   }
 
 }  // namespace

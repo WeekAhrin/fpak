@@ -9,6 +9,8 @@ endif()
 
 option(FPAK_BUILD_TESTS "Build fpak unit tests" ${FPAK_IS_TOP_LEVEL})
 option(FPAK_INSTALL "Enable install rules for fpak" ${FPAK_IS_TOP_LEVEL})
+option(FPAK_ENABLE_ZSTD "Enable Zstd codec in fpak" ON)
+option(FPAK_ENABLE_LZMA "Enable LZMA/XZ codec in fpak" ON)
 option(FPAK_ALLOW_FETCHCONTENT
   "Fetch aws-lc/xz/zstd via FetchContent when system libraries are not found (e.g. Android/Emscripten)" ON)
 
@@ -19,31 +21,36 @@ if(OpenSSL_FOUND AND TARGET OpenSSL::Crypto)
 endif()
 
 set(_FPAK_LZMA_TARGET "")
-find_package(LibLZMA QUIET)
-if(LibLZMA_FOUND AND TARGET LibLZMA::LibLZMA)
-  set(_FPAK_LZMA_TARGET LibLZMA::LibLZMA)
+if(FPAK_ENABLE_LZMA)
+  find_package(LibLZMA QUIET)
+  if(LibLZMA_FOUND AND TARGET LibLZMA::LibLZMA)
+    set(_FPAK_LZMA_TARGET LibLZMA::LibLZMA)
+  endif()
 endif()
 
 set(_FPAK_ZSTD_TARGET "")
-find_package(zstd CONFIG QUIET)
-if(TARGET zstd::libzstd_shared)
-  set(_FPAK_ZSTD_TARGET zstd::libzstd_shared)
-elseif(TARGET zstd::libzstd_static)
-  set(_FPAK_ZSTD_TARGET zstd::libzstd_static)
-elseif(TARGET zstd::libzstd)
-  set(_FPAK_ZSTD_TARGET zstd::libzstd)
-else()
-  find_package(PkgConfig QUIET)
-  if(PkgConfig_FOUND AND (NOT CMAKE_CROSSCOMPILING OR DEFINED ENV{PKG_CONFIG_SYSROOT_DIR}))
-    pkg_check_modules(ZSTD QUIET IMPORTED_TARGET libzstd)
-    if(TARGET PkgConfig::ZSTD)
-      set(_FPAK_ZSTD_TARGET PkgConfig::ZSTD)
+if(FPAK_ENABLE_ZSTD)
+  find_package(zstd CONFIG QUIET)
+  if(TARGET zstd::libzstd_shared)
+    set(_FPAK_ZSTD_TARGET zstd::libzstd_shared)
+  elseif(TARGET zstd::libzstd_static)
+    set(_FPAK_ZSTD_TARGET zstd::libzstd_static)
+  elseif(TARGET zstd::libzstd)
+    set(_FPAK_ZSTD_TARGET zstd::libzstd)
+  else()
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND AND (NOT CMAKE_CROSSCOMPILING OR DEFINED ENV{PKG_CONFIG_SYSROOT_DIR}))
+      pkg_check_modules(ZSTD QUIET IMPORTED_TARGET libzstd)
+      if(TARGET PkgConfig::ZSTD)
+        set(_FPAK_ZSTD_TARGET PkgConfig::ZSTD)
+      endif()
     endif()
   endif()
 endif()
 
 set(_FPAK_EXTRA_INCLUDES "")
-if((NOT _FPAK_CRYPTO_TARGET OR NOT _FPAK_LZMA_TARGET OR NOT _FPAK_ZSTD_TARGET) AND FPAK_ALLOW_FETCHCONTENT)
+if((NOT _FPAK_CRYPTO_TARGET OR (FPAK_ENABLE_LZMA AND NOT _FPAK_LZMA_TARGET) OR
+    (FPAK_ENABLE_ZSTD AND NOT _FPAK_ZSTD_TARGET)) AND FPAK_ALLOW_FETCHCONTENT)
   include(FetchContent)
   set(_fpak_had_build_testing OFF)
   if(DEFINED BUILD_TESTING)
@@ -78,7 +85,7 @@ if((NOT _FPAK_CRYPTO_TARGET OR NOT _FPAK_LZMA_TARGET OR NOT _FPAK_ZSTD_TARGET) A
     endif()
   endif()
 
-  if(NOT _FPAK_LZMA_TARGET)
+  if(FPAK_ENABLE_LZMA AND NOT _FPAK_LZMA_TARGET)
     message(STATUS "fpak: LibLZMA not found; fetching xz v5.8.2")
     set(XZ_TOOL_XZ OFF CACHE BOOL "" FORCE)
     set(XZ_TOOL_XZDEC OFF CACHE BOOL "" FORCE)
@@ -104,7 +111,7 @@ if((NOT _FPAK_CRYPTO_TARGET OR NOT _FPAK_LZMA_TARGET OR NOT _FPAK_ZSTD_TARGET) A
     endif()
   endif()
 
-  if(NOT _FPAK_ZSTD_TARGET)
+  if(FPAK_ENABLE_ZSTD AND NOT _FPAK_ZSTD_TARGET)
     message(STATUS "fpak: zstd not found; fetching zstd v1.5.7")
     set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
     set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -137,10 +144,10 @@ endif()
 if(NOT _FPAK_CRYPTO_TARGET)
   message(FATAL_ERROR "fpak: OpenSSL::Crypto not found (enable FPAK_ALLOW_FETCHCONTENT or install OpenSSL)")
 endif()
-if(NOT _FPAK_LZMA_TARGET)
+if(FPAK_ENABLE_LZMA AND NOT _FPAK_LZMA_TARGET)
   message(FATAL_ERROR "fpak: LibLZMA not found (enable FPAK_ALLOW_FETCHCONTENT or install liblzma)")
 endif()
-if(NOT _FPAK_ZSTD_TARGET)
+if(FPAK_ENABLE_ZSTD AND NOT _FPAK_ZSTD_TARGET)
   message(FATAL_ERROR "fpak: libzstd not found (enable FPAK_ALLOW_FETCHCONTENT or install libzstd)")
 endif()
 
@@ -156,8 +163,17 @@ target_include_directories(fpak
 target_link_libraries(fpak
   INTERFACE
     ${_FPAK_CRYPTO_TARGET}
-    ${_FPAK_LZMA_TARGET}
-    ${_FPAK_ZSTD_TARGET}
+)
+if(FPAK_ENABLE_LZMA)
+  target_link_libraries(fpak INTERFACE ${_FPAK_LZMA_TARGET})
+endif()
+if(FPAK_ENABLE_ZSTD)
+  target_link_libraries(fpak INTERFACE ${_FPAK_ZSTD_TARGET})
+endif()
+target_compile_definitions(fpak
+  INTERFACE
+    FPAK_ENABLE_ZSTD=$<BOOL:${FPAK_ENABLE_ZSTD}>
+    FPAK_ENABLE_LZMA=$<BOOL:${FPAK_ENABLE_LZMA}>
 )
 target_compile_features(fpak INTERFACE cxx_std_20)
 
