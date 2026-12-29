@@ -1,6 +1,6 @@
 # fpak
 
-[![CI](https://github.com/reflet-cpp/fpak/actions/workflows/ci.yml/badge.svg)](https://github.com/reflet-cpp/fpak/actions/workflows/ci.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/reflet-cpp/fpak/badge)](https://scorecard.dev/viewer/?uri=github.com/reflet-cpp/fpak) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/WeekAhrin/fpak/actions/workflows/ci.yml/badge.svg)](https://github.com/WeekAhrin/fpak/actions/workflows/ci.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/WeekAhrin/fpak/badge)](https://scorecard.dev/viewer/?uri=github.com/WeekAhrin/fpak) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 Header-only C++20/23/26 library for reading, writing, verifying, compressing, and layering `.fpak` v1 binary archives. Supports IEEE 802.3 CRC-32, FIPS 180-4 SHA-256, HMAC-SHA256, RFC 8032 Ed25519 signatures, layered overlays with tombstone shadowing, built-in LZ4 block codecs, and optional Zstd/LZMA compression and delta coding.
 
