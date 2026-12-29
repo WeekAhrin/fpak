@@ -164,8 +164,75 @@ target_compile_features(fpak INTERFACE cxx_std_20)
 if(FPAK_BUILD_TESTS)
   enable_testing()
 
-  add_executable(fpak_tests tests/test_fpak.cpp)
-  target_link_libraries(fpak_tests PRIVATE fpak::fpak)
+  set(_FPAK_GTEST_TARGET "")
+  set(_FPAK_GTEST_SOURCE_DIR "")
+  if(TARGET GTest::gtest_main)
+    set(_FPAK_GTEST_TARGET GTest::gtest_main)
+  elseif(TARGET gtest_main)
+    set(_FPAK_GTEST_TARGET gtest_main)
+  else()
+    find_package(GTest CONFIG QUIET)
+    if(TARGET GTest::gtest_main)
+      set(_FPAK_GTEST_TARGET GTest::gtest_main)
+    endif()
+  endif()
+
+  if(NOT _FPAK_GTEST_SOURCE_DIR AND DEFINED googletest_SOURCE_DIR AND
+     EXISTS "${googletest_SOURCE_DIR}/googletest/src/gtest-all.cc")
+    set(_FPAK_GTEST_SOURCE_DIR "${googletest_SOURCE_DIR}")
+  endif()
+
+  if(NOT _FPAK_GTEST_TARGET)
+    set(_fpak_gtest_candidates "${CMAKE_CURRENT_SOURCE_DIR}/../forma/third_party/googletest")
+    if(DEFINED ENV{REFLET_CACHE_DIR} AND NOT "$ENV{REFLET_CACHE_DIR}" STREQUAL "")
+      list(APPEND _fpak_gtest_candidates "$ENV{REFLET_CACHE_DIR}/deps/googletest-v1.17.0")
+    endif()
+    if(WIN32 AND DEFINED ENV{LOCALAPPDATA} AND NOT "$ENV{LOCALAPPDATA}" STREQUAL "")
+      list(APPEND _fpak_gtest_candidates "$ENV{LOCALAPPDATA}/reflet/deps/googletest-v1.17.0")
+    elseif(APPLE AND DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+      list(APPEND _fpak_gtest_candidates "$ENV{HOME}/Library/Caches/reflet/deps/googletest-v1.17.0")
+    elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+      list(APPEND _fpak_gtest_candidates "$ENV{HOME}/.cache/reflet/deps/googletest-v1.17.0")
+    endif()
+
+    foreach(_fpak_gtest_dir IN LISTS _fpak_gtest_candidates)
+      if(EXISTS "${_fpak_gtest_dir}/CMakeLists.txt")
+        set(_FPAK_GTEST_SOURCE_DIR "${_fpak_gtest_dir}")
+        break()
+      endif()
+    endforeach()
+
+    if(_FPAK_GTEST_SOURCE_DIR)
+      set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+      set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+      set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+      add_subdirectory("${_FPAK_GTEST_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_googletest" EXCLUDE_FROM_ALL)
+      set(_FPAK_GTEST_TARGET GTest::gtest_main)
+    elseif(FPAK_ALLOW_FETCHCONTENT)
+      include(FetchContent)
+      set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+      set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+      set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+      FetchContent_Declare(googletest
+        URL "https://github.com/google/googletest/archive/refs/tags/v1.17.0.tar.gz"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+      )
+      FetchContent_MakeAvailable(googletest)
+      set(_FPAK_GTEST_SOURCE_DIR "${googletest_SOURCE_DIR}")
+      set(_FPAK_GTEST_TARGET GTest::gtest_main)
+    else()
+      message(FATAL_ERROR "fpak: GoogleTest not found (enable FPAK_ALLOW_FETCHCONTENT or install GTest)")
+    endif()
+  endif()
+
+  set(_FPAK_TEST_SOURCES
+    tests/test_fpak_archive.cpp
+    tests/test_fpak_crypto_and_compression.cpp
+    tests/test_fpak_patch.cpp
+  )
+
+  add_executable(fpak_tests ${_FPAK_TEST_SOURCES})
+  target_link_libraries(fpak_tests PRIVATE fpak::fpak ${_FPAK_GTEST_TARGET})
   if(MSVC)
     target_compile_options(fpak_tests PRIVATE /W4 /WX)
   else()
@@ -173,9 +240,27 @@ if(FPAK_BUILD_TESTS)
   endif()
   add_test(NAME fpak_tests COMMAND fpak_tests)
 
-  if(NOT MSVC)
-    add_executable(fpak_tests_noexc tests/test_fpak.cpp)
-    target_link_libraries(fpak_tests_noexc PRIVATE fpak::fpak)
+  if(NOT MSVC AND _FPAK_GTEST_SOURCE_DIR AND EXISTS "${_FPAK_GTEST_SOURCE_DIR}/googletest/src/gtest-all.cc")
+    find_package(Threads QUIET)
+    add_library(fpak_gtest_noexc STATIC
+      "${_FPAK_GTEST_SOURCE_DIR}/googletest/src/gtest-all.cc"
+      "${_FPAK_GTEST_SOURCE_DIR}/googletest/src/gtest_main.cc"
+    )
+    target_include_directories(fpak_gtest_noexc
+      SYSTEM PUBLIC "${_FPAK_GTEST_SOURCE_DIR}/googletest/include"
+      PRIVATE "${_FPAK_GTEST_SOURCE_DIR}/googletest"
+    )
+    target_compile_definitions(fpak_gtest_noexc
+      PUBLIC GTEST_HAS_EXCEPTIONS=0 GTEST_HAS_RTTI=0
+    )
+    target_compile_options(fpak_gtest_noexc PRIVATE -fno-exceptions -fno-rtti)
+    target_compile_features(fpak_gtest_noexc PUBLIC cxx_std_20)
+    if(Threads_FOUND)
+      target_link_libraries(fpak_gtest_noexc PUBLIC Threads::Threads)
+    endif()
+
+    add_executable(fpak_tests_noexc ${_FPAK_TEST_SOURCES})
+    target_link_libraries(fpak_tests_noexc PRIVATE fpak::fpak fpak_gtest_noexc)
     target_compile_options(fpak_tests_noexc PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME fpak_tests_noexc COMMAND fpak_tests_noexc)
   endif()

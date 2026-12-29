@@ -65,10 +65,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang-format libssl-dev libzstd-dev liblzma-dev pkg-config
 
       - name: Check formatting
-        run: clang-format --dry-run --Werror include/fpak/*.hpp tests/*.cpp
+        run: clang-format --dry-run --Werror include/fpak/*.hpp tests/*.hpp tests/*.cpp
 
       - name: Check C++20/23/26 -fno-exceptions -fno-rtti
         run: |
           for std in c++20 c++23 c++26; do
-            g++ -std=$std -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only tests/test_fpak.cpp
+            printf '#include <fpak/fpak.hpp>\n#include <fpak/builder.hpp>\n#include <fpak/codec.hpp>\n#include <fpak/ed25519.hpp>\n#include <fpak/hash.hpp>\n#include <fpak/overlay.hpp>\n' \
+              | g++ -x c++ -std=$std -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only -
           done
